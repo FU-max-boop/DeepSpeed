@@ -6,18 +6,83 @@
 import pytest
 import torch
 import torch.nn.functional as F
+import deepspeed.sequence.layer as sequence_layer
 import deepspeed.comm as dist
 from deepspeed import initialize
 import deepspeed.runtime.sequence_parallel.parallel_state_sp as sp_mpu
 from transformers import AutoModel
 from unit.common import DistributedTest
-from deepspeed.sequence.layer import _SeqAllToAll
+from deepspeed.sequence.layer import DistributedAttention, _SeqAllToAll
 from deepspeed.sequence.fpdt_layer import _FPDTGPUOffloadingAttentionImpl_, FPDT_InputConstruct
 from unit.util import skip_on_arch
 from unit.simple_model import *
 from deepspeed.utils import groups
 from deepspeed.module_inject.tp_shard import AutoTPMeta, get_shard_size_list
 #Use mesh device to create data and sequence parallel group
+
+
+class _GQAAttention(torch.nn.Module):
+
+    def forward(self, query, key, value):
+        return query + key.mean(dim=2, keepdim=True) + value.mean(dim=2, keepdim=True)
+
+
+def test_distributed_attention_keeps_head_counts_per_call(monkeypatch):
+    calls = []
+
+    def fake_single_all_to_all(input,
+                               scatter_idx,
+                               gather_idx,
+                               batch_dim_idx,
+                               group,
+                               async_op=False,
+                               handle=None,
+                               type=None,
+                               total_heads=None,
+                               partition_heads=None):
+        calls.append((total_heads, partition_heads))
+        return input.clone()
+
+    monkeypatch.setattr(sequence_layer, "single_all_to_all", fake_single_all_to_all)
+
+    first = DistributedAttention(_GQAAttention(), object())
+    second = DistributedAttention(_GQAAttention(), object())
+
+    def inputs(query_heads, kv_heads):
+        query = torch.randn(1, 4, query_heads, 2, requires_grad=True)
+        key = torch.randn(1, 4, kv_heads, 2, requires_grad=True)
+        value = torch.randn(1, 4, kv_heads, 2, requires_grad=True)
+        return query, key, value
+
+    first_output = first(*inputs(query_heads=6, kv_heads=3), batch_dim_idx=0)
+    second_output = second(*inputs(query_heads=10, kv_heads=5), batch_dim_idx=0)
+
+    assert calls == [(6, 3), (3, 3), (3, 3), (6, 3), (10, 5), (5, 5), (5, 5), (10, 5)]
+    with pytest.raises(AssertionError, match="Query heads .* must be divisible"):
+        first(*inputs(query_heads=6, kv_heads=4), batch_dim_idx=0)
+
+    calls.clear()
+    (first_output.sum() + second_output.sum()).backward()
+
+    assert sorted(calls) == sorted([(6, 3), (6, 3), (3, 3), (3, 3), (10, 5), (10, 5), (5, 5), (5, 5)])
+
+
+def test_legacy_even_heads_do_not_set_fallback(monkeypatch):
+
+    def fake_all_to_all_single(output, input, **kwargs):
+        output.copy_(input)
+
+    monkeypatch.setattr(sequence_layer, "_ulysses_num_kv_heads", None)
+    monkeypatch.setattr(sequence_layer.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(sequence_layer.dist, "all_to_all_single", fake_all_to_all_single)
+
+    outputs = []
+    for num_heads in (8, 4):
+        input_tensor = torch.randn(1, 4, num_heads, 2)
+        outputs.append(sequence_layer.single_all_to_all(input_tensor, 2, 0, 0, object()))
+
+    assert [output.shape[2] for output in outputs] == [4, 2]
+    assert sequence_layer.get_ulysses_num_kv_heads() is None
 
 
 class TestUlyssesCheckpointLoad(DistributedTest):
@@ -225,6 +290,52 @@ class TestUlyssesAll2All_odd(DistributedTest):
         for i in range(0, len(outputs)):
             assert torch.allclose(inputs[i],
                                   outputs[i]), f"[{dist.get_rank()}]Outputs differ for sequence dim {seq_dims[i]}"
+
+
+class TestUlyssesAll2AllGQA(DistributedTest):
+    world_size = 2
+
+    def test_query_heads_follow_kv_head_partitions(self) -> None:
+        skip_on_arch(min_arch=8)
+        model = SimpleModel(hidden_dim=4)
+        ds_engine, _, _, _ = initialize(model=model,
+                                        config_params={"train_batch_size": self.world_size},
+                                        mesh_param=(1, self.world_size))
+
+        batch_size = 1
+        local_seq_len = 2
+        query_heads = 6
+        kv_heads = 3
+        head_dim = 2
+        rank = groups._get_sequence_parallel_rank()
+
+        batch_indices = torch.arange(batch_size).reshape(-1, 1, 1, 1)
+        seq_indices = torch.arange(local_seq_len).reshape(1, -1, 1, 1)
+        head_indices = torch.arange(query_heads).reshape(1, 1, -1, 1)
+        input_tensor = batch_indices * 100 + (seq_indices + local_seq_len * rank) * 10 + head_indices
+        input_tensor = input_tensor.expand(-1, -1, -1, head_dim).contiguous().to(ds_engine.device).float()
+        input_tensor.requires_grad_()
+
+        s2h_tensor = _SeqAllToAll.apply(ds_engine.seq_parallel_group, input_tensor, 2, 1, 0, None, None, None, True,
+                                        query_heads, kv_heads)
+
+        shard_list = get_shard_size_list(query_heads, self.world_size, AutoTPMeta(num_kv_heads=kv_heads))
+        assert shard_list == [4, 2]
+        assert s2h_tensor.shape == (batch_size, local_seq_len * self.world_size, shard_list[rank], head_dim)
+
+        global_seq_indices = torch.arange(local_seq_len * self.world_size).reshape(1, -1, 1, 1)
+        local_head_indices = torch.arange(shard_list[rank]).reshape(1, 1, -1, 1)
+        head_offset = sum(shard_list[:rank])
+        expected = batch_indices * 100 + global_seq_indices * 10 + local_head_indices + head_offset
+        expected = expected.expand(-1, -1, -1, head_dim).to(ds_engine.device).float()
+        assert torch.equal(s2h_tensor, expected)
+
+        h2s_tensor = _SeqAllToAll.apply(ds_engine.seq_parallel_group, s2h_tensor, 1, 2, 0, None, None, None, True,
+                                        query_heads, kv_heads)
+        assert torch.equal(h2s_tensor, input_tensor)
+
+        s2h_tensor.sum().backward()
+        assert torch.equal(input_tensor.grad, torch.ones_like(input_tensor))
 
 
 @pytest.mark.parametrize("d0", [4, 1])  #batch dimension

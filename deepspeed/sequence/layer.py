@@ -15,13 +15,9 @@ from deepspeed.accelerator import get_accelerator
 from deepspeed.module_inject.tp_shard import AutoTPMeta, get_shard_size_list
 from deepspeed.utils import groups
 
-# Ulysses sequence parallelism keeps its own kv-head count, memoized on the first uneven
-# all-to-all. The state lives here, independent of AutoTP.
-# TODO: this is process-wide and never reset, so the first model to take the uneven path locks
-# every later Ulysses call into it -- a second model with a different head count would then be
-# split against the first one's value. Moving it onto the attention instance means threading the
-# total head count through _SeqAllToAll and its backward pass, because the gather direction
-# cannot recover it from the tensor shape alone.
+# Kept for callers that use the low-level all-to-all helpers without supplying a head count.
+# DistributedAttention threads per-call state instead, so models using the public wrapper do not
+# read or mutate this compatibility fallback.
 _ulysses_num_kv_heads = None
 
 
@@ -34,8 +30,8 @@ def get_ulysses_num_kv_heads():
     return _ulysses_num_kv_heads
 
 
-def _ulysses_meta():
-    return AutoTPMeta(num_kv_heads=_ulysses_num_kv_heads)
+def _ulysses_meta(partition_heads):
+    return AutoTPMeta(num_kv_heads=partition_heads)
 
 
 try:
@@ -151,13 +147,17 @@ def apply_rotary_pos_emb(t, freqs_cos, freqs_sin):
     return res
 
 
-def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group):
+def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group, total_heads, partition_heads):
     seq_world_size = dist.get_world_size(group)
     inp_shape = list(input.shape)
     assert batch_dim_idx in [0, 1], "batch_dim_idx must be either 0 or 1"
+    assert total_heads % partition_heads == 0, (
+        f"Number of heads ({total_heads}) must be divisible by the number of partition heads ({partition_heads})")
+    head_group_ratio = total_heads // partition_heads
+    ulysses_meta = _ulysses_meta(partition_heads)
 
     if not (scatter_idx < 2):
-        input_splits = get_shard_size_list(inp_shape[scatter_idx], seq_world_size, _ulysses_meta())
+        input_splits = get_shard_size_list(total_heads, seq_world_size, ulysses_meta)
         input = input.transpose(0, scatter_idx).contiguous()
         local_heads = input_splits[groups._get_sequence_parallel_rank()]
         output_splits = [local_heads] * seq_world_size
@@ -191,7 +191,7 @@ def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group):
         elif batch_dim_idx == 1:  #s,b,h
             input = input.transpose(1, 2).contiguous()  #s,h,b
         seq_len, h, batch_size = input.shape
-        num_local_heads_list = get_shard_size_list(get_ulysses_num_kv_heads(), seq_world_size, _ulysses_meta())
+        num_local_heads_list = get_shard_size_list(total_heads, seq_world_size, ulysses_meta)
         local_heads = num_local_heads_list[groups._get_sequence_parallel_rank()]
         h_dim = h // local_heads
         local_seq_len = seq_len // seq_world_size
@@ -202,7 +202,7 @@ def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group):
         coeff = local_seq_len_with_heads // local_heads  #per head: dim size of local_seq_len*hdim
 
         #uneven seq_world_size coeff,  total_heads/local_heads.
-        heads_scale_coeff = get_ulysses_num_kv_heads() / local_heads
+        heads_scale_coeff = total_heads / local_heads
 
         output_splits = [num_local_heads * coeff for num_local_heads in num_local_heads_list]
         output_buff_d1_size = int(heads_scale_coeff * local_seq_len_with_heads)
@@ -219,9 +219,10 @@ def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group):
         #total_num_large_heads=sum([2,2,2])=7
         #total_num_small_heads=sum([1])=1
 
-        chunk_num_heads_small = get_ulysses_num_kv_heads() // seq_world_size  # even heads compatible
-        chunk_num_heads_large = chunk_num_heads_small + 1
-        num_chunk_heads_large = get_ulysses_num_kv_heads() % seq_world_size
+        chunk_num_head_groups_small = partition_heads // seq_world_size
+        chunk_num_heads_small = chunk_num_head_groups_small * head_group_ratio
+        chunk_num_heads_large = (chunk_num_head_groups_small + 1) * head_group_ratio
+        num_chunk_heads_large = partition_heads % seq_world_size
         num_chunk_heads_small = seq_world_size - num_chunk_heads_large
         total_num_large_heads = num_chunk_heads_large * chunk_num_heads_large
         total_num_small_heads = num_chunk_heads_small * chunk_num_heads_small
@@ -261,21 +262,42 @@ def uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group):
     return output
 
 
-def single_all_to_all(input, scatter_idx, gather_idx, batch_dim_idx, group, async_op=False, handle=None, type=None):
+def single_all_to_all(input,
+                      scatter_idx,
+                      gather_idx,
+                      batch_dim_idx,
+                      group,
+                      async_op=False,
+                      handle=None,
+                      type=None,
+                      total_heads=None,
+                      partition_heads=None):
     seq_world_size = dist.get_world_size(group)
-    # we only need num_heads once
-    num_heads = input.shape[2]
+    if total_heads is None:
+        total_heads = get_ulysses_num_kv_heads()
+        if total_heads is None and not scatter_idx < 2:
+            total_heads = input.shape[scatter_idx]
+            if total_heads % seq_world_size != 0:
+                set_ulysses_num_kv_heads(total_heads)
+    if partition_heads is None:
+        partition_heads = total_heads
 
-    if get_ulysses_num_kv_heads() is not None or (num_heads % seq_world_size != 0 and not scatter_idx < 2):
-        # Assuming here that the number of heads for q is consistent with kv
-        # If not, additional logic is required for cases like GQA
-        if get_ulysses_num_kv_heads() is None:
-            assert num_heads > seq_world_size, f"Number of heads ({num_heads}) must be larger than sequence parallel size ({seq_world_size})"
-            # set heads at first call by num_total_heads.
-            # then use ``get_ulysses_num_kv_heads() is not None`` to re-entry uneven path.
-            set_ulysses_num_kv_heads(num_heads)
+    if total_heads is not None and partition_heads is not None:
+        assert total_heads % partition_heads == 0, (
+            f"Number of heads ({total_heads}) must be divisible by the number of partition heads "
+            f"({partition_heads})")
+
+    if not scatter_idx < 2:
+        assert input.shape[scatter_idx] == total_heads, (
+            f"Input has {input.shape[scatter_idx]} heads on scatter dimension {scatter_idx}, "
+            f"but total_heads is {total_heads}")
+
+    if partition_heads is not None and partition_heads % seq_world_size != 0:
+        assert partition_heads > seq_world_size, (
+            f"Number of partition heads ({partition_heads}) must be larger than sequence parallel size "
+            f"({seq_world_size})")
         assert async_op == False, "uneven head sp does not support async op"
-        return uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group)
+        return uneven_heads_all2all(input, scatter_idx, gather_idx, batch_dim_idx, group, total_heads, partition_heads)
 
     pre_all2all_permute_idx, pre_all2all_inp_shape, post_all2all_permute_idx, post_all2all_res_shape = _generate_layout_params(
         scatter_idx, batch_dim_idx, seq_world_size, input)
@@ -329,7 +351,18 @@ class _SeqAllToAll(torch.autograd.Function):
                 stream=None,
                 handle=None,
                 type=None,
-                is_fwd=True) -> Tensor:
+                is_fwd=True,
+                total_heads=None,
+                partition_heads=None) -> Tensor:
+        if total_heads is None:
+            total_heads = get_ulysses_num_kv_heads()
+            if total_heads is None and not scatter_idx < 2:
+                total_heads = input.shape[scatter_idx]
+                if total_heads % dist.get_world_size(group) != 0:
+                    set_ulysses_num_kv_heads(total_heads)
+        if partition_heads is None:
+            partition_heads = total_heads
+
         ctx.group = group
         ctx.scatter_idx = scatter_idx
         ctx.gather_idx = gather_idx
@@ -337,29 +370,54 @@ class _SeqAllToAll(torch.autograd.Function):
         ctx.handle = handle
         ctx.type = type
         ctx.batch_dim_idx = batch_dim_idx
+        ctx.total_heads = total_heads
+        ctx.partition_heads = partition_heads
         if ctx.handle is None:
-            res = single_all_to_all(input, scatter_idx, gather_idx, batch_dim_idx, group, False)
+            res = single_all_to_all(input,
+                                    scatter_idx,
+                                    gather_idx,
+                                    batch_dim_idx,
+                                    group,
+                                    False,
+                                    total_heads=total_heads,
+                                    partition_heads=partition_heads)
 
         else:
             # overlap communication path
             if not is_fwd and type == 'o':
                 assert ctx.stream != None
-                res = single_all_to_all(input, scatter_idx, gather_idx, batch_dim_idx, group, False)
+                res = single_all_to_all(input,
+                                        scatter_idx,
+                                        gather_idx,
+                                        batch_dim_idx,
+                                        group,
+                                        False,
+                                        total_heads=total_heads,
+                                        partition_heads=partition_heads)
                 get_accelerator().current_stream().wait_stream(ctx.stream)
                 # The computation of d o_weight can overlap with the communication of d o_input
 
             elif not is_fwd and type in ('q', 'k'):
                 # Achieve communication overlap by pipelining the matrix computation and communication of dq, dk, and dv
                 type = 'd' + type
-                res = single_all_to_all(input, scatter_idx, gather_idx, batch_dim_idx, group, True, handle, type)
+                res = single_all_to_all(input, scatter_idx, gather_idx, batch_dim_idx, group, True, handle, type,
+                                        total_heads, partition_heads)
 
             elif is_fwd and type in ('q', 'k'):
                 # Achieve communication overlap by pipelining the matrix computation and communication of q, k, and v
                 type = 'fwd_' + type
-                res = single_all_to_all(input, scatter_idx, gather_idx, batch_dim_idx, group, False, handle, type)
+                res = single_all_to_all(input, scatter_idx, gather_idx, batch_dim_idx, group, False, handle, type,
+                                        total_heads, partition_heads)
 
             else:
-                res = single_all_to_all(input, scatter_idx, gather_idx, batch_dim_idx, group, False)
+                res = single_all_to_all(input,
+                                        scatter_idx,
+                                        gather_idx,
+                                        batch_dim_idx,
+                                        group,
+                                        False,
+                                        total_heads=total_heads,
+                                        partition_heads=partition_heads)
 
         return res
 
@@ -368,7 +426,8 @@ class _SeqAllToAll(torch.autograd.Function):
 
         return (None,
                 _SeqAllToAll.apply(ctx.group, *grad_output, ctx.gather_idx, ctx.scatter_idx, ctx.batch_dim_idx,
-                                   ctx.stream, ctx.handle, ctx.type, False), None, None, None, None, None, None, None)
+                                   ctx.stream, ctx.handle, ctx.type, False, ctx.total_heads,
+                                   ctx.partition_heads), None, None, None, None, None, None, None, None, None)
 
 
 class DistributedAttention(torch.nn.Module):
@@ -445,17 +504,24 @@ class DistributedAttention(torch.nn.Module):
 
             return pre_hook_fun
 
+        query_heads = query.shape[self.scatter_idx]
+        key_heads = key.shape[self.scatter_idx]
+        value_heads = value.shape[self.scatter_idx]
+        assert key_heads == value_heads, f"Key heads ({key_heads}) and value heads ({value_heads}) must match"
+        assert query_heads % key_heads == 0, (
+            f"Query heads ({query_heads}) must be divisible by key/value heads ({key_heads})")
+
         self.layer_sync(query)
         query_layer = _SeqAllToAll.apply(self.spg, query, self.scatter_idx, self.gather_idx, batch_dim_idx, None,
-                                         self.overlap_handles, 'q')
+                                         self.overlap_handles, 'q', True, query_heads, key_heads)
         self.layer_sync(key)
         key_layer = _SeqAllToAll.apply(self.spg, key, self.scatter_idx, self.gather_idx, batch_dim_idx, None,
-                                       self.overlap_handles, 'k')
+                                       self.overlap_handles, 'k', True, key_heads, key_heads)
         if self.sp_overlap_comm:
             self.default_stream.wait_stream(self.sp_stream)
 
         value_layer = _SeqAllToAll.apply(self.spg, value, self.scatter_idx, self.gather_idx, batch_dim_idx, None,
-                                         self.overlap_handles, 'v')
+                                         self.overlap_handles, 'v', True, value_heads, value_heads)
 
         if self.sp_overlap_comm:
             # Register a hook to synchronize dq and dk after the all-to-all
@@ -477,7 +543,7 @@ class DistributedAttention(torch.nn.Module):
         context_layer = self.local_attn(query_layer, key_layer, value_layer, *args, **kwargs)
 
         output = _SeqAllToAll.apply(self.spg, context_layer, self.gather_idx, self.scatter_idx, batch_dim_idx,
-                                    self.sp_stream, self.overlap_handles, 'o')
+                                    self.sp_stream, self.overlap_handles, 'o', True, query_heads, key_heads)
 
         #out e.g., [s/p::h]
         return output
